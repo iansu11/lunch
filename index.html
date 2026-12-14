@@ -1,0 +1,383 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>午餐選擇器</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  :root { --bg:#faf6ef; --card:#fff; --text:#2a2420; --dim:#776d64; --line:#e4dcd0; --accent:#d93a2b; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#1b1816; --card:#26221f; --text:#f1ebe3; --dim:#a99f94; --line:#3b3530; --accent:#e8584a; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family:system-ui,"Microsoft JhengHei",sans-serif; }
+  main { max-width:640px; margin:0 auto; padding:20px 16px 110px; }
+  h1 { margin:0 0 4px; }
+  .dim { color:var(--dim); font-size:14px; }
+  #map { height:300px; border-radius:12px; border:1px solid var(--line); margin-top:12px; z-index:0; }
+  .row { display:flex; gap:8px; margin-top:10px; flex-wrap:wrap; }
+  input, select, button { font:inherit; color:var(--text); background:var(--card); border:1px solid var(--line); border-radius:10px; padding:9px 12px; }
+  input { flex:1; min-width:140px; }
+  button { cursor:pointer; }
+  button:disabled { opacity:.5; cursor:default; }
+  .primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:700; }
+  #status { min-height:20px; margin-top:8px; }
+  #winner { display:none; background:var(--accent); color:#fff; border-radius:12px; padding:18px; margin-top:14px; }
+  #winner strong { display:block; font-size:30px; margin:4px 0; }
+  #winner a { color:#fff; font-weight:700; }
+  ul { list-style:none; padding:0; }
+  li { display:flex; gap:10px; background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px; margin-bottom:8px; }
+  li.on { border-color:var(--accent); box-shadow:0 0 0 1px var(--accent); }
+  li .info { flex:1; min-width:0; cursor:pointer; }
+  li h3 { margin:0 0 4px; font-size:17px; }
+  li a { color:var(--accent); font-size:14px; }
+  li button { align-self:flex-start; }
+  .bar { position:fixed; left:0; right:0; bottom:0; background:var(--bg); border-top:1px solid var(--line); padding:12px 16px; }
+  .bar button { display:block; width:100%; max-width:608px; margin:0 auto; font-size:18px; padding:13px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>今天午餐，吃哪間？</h1>
+  <div class="dim">先找附近的店，刪掉不想吃的，最後交給運氣。</div>
+
+  <div id="map"></div>
+  <div class="dim">定位不準的話，直接在地圖上點你實際的位置，紅圈就是搜尋範圍。</div>
+
+  <form id="searchForm">
+    <div class="row">
+      <input id="area" placeholder="輸入地點，例如：台北車站">
+      <button type="button" id="locate">使用目前位置</button>
+    </div>
+    <div class="row">
+      <select id="radius" aria-label="搜尋範圍">
+        <option value="300">300 公尺</option>
+        <option value="500">500 公尺</option>
+        <option value="1000" selected>1 公里</option>
+        <option value="2000">2 公里</option>
+      </select>
+      <input id="keyword" placeholder="想吃什麼？（可留空，例如：麵）">
+      <button class="primary" id="searchBtn">搜尋</button>
+    </div>
+  </form>
+  <div id="status" class="dim" role="status"></div>
+
+  <div id="winner"></div>
+
+  <div class="row" style="justify-content:space-between;align-items:center">
+    <h2 style="margin:0">候選清單 <span id="count" class="dim"></span></h2>
+    <button type="button" id="clear">清除全部</button>
+  </div>
+  <ul id="list"></ul>
+
+  <form id="addForm" class="row">
+    <input id="newName" placeholder="手動新增店名" maxlength="60">
+    <button>加入清單</button>
+  </form>
+  <p class="dim">店家資料來自 OpenStreetMap，可能有漏店或過期，且沒有評分。清單只存在這個瀏覽器裡。</p>
+</main>
+<div class="bar"><button class="primary" id="pick">幫我決定</button></div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const OVERPASS = [
+  "https://overpass-api.de/api/interpreter",
+  "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+  "https://overpass.private.coffee/api/interpreter",
+  "https://overpass.kumi.systems/api/interpreter",
+];
+const CUISINE = {
+  chinese:"中式", taiwanese:"台式", japanese:"日式", korean:"韓式", thai:"泰式", vietnamese:"越式",
+  italian:"義式", american:"美式", noodle:"麵食", noodles:"麵食", ramen:"拉麵", sushi:"壽司",
+  hotpot:"火鍋", hot_pot:"火鍋", barbecue:"燒烤", seafood:"海鮮", vegetarian:"素食", vegan:"素食",
+  burger:"漢堡", pizza:"披薩", dumpling:"餃子", sandwich:"三明治", breakfast:"早餐", curry:"咖哩",
+};
+const TYPE = { restaurant:"餐廳", fast_food:"速食／小吃", food_court:"美食街" };
+
+const $ = (id) => document.getElementById(id);
+const store = {
+  get() { try { return JSON.parse(localStorage.getItem("lunch") || "{}"); } catch { return {}; } },
+  set(v) { try { localStorage.setItem("lunch", JSON.stringify(v)); } catch {} },
+};
+const saved = store.get();
+let places = Array.isArray(saved.places) ? saved.places : [];
+let center = saved.center || null;
+let selected = null;
+let timer = null;
+
+// ---------- 地圖（地圖套件載入失敗時，清單和抽選照常可用） ----------
+let map = null, pins = null, me = null;
+if (window.L) {
+  map = L.map("map").setView(center ? [center.lat, center.lng] : [23.7, 120.95], center ? 15 : 7);
+  L.tileLayer("https://wmts.nlsc.gov.tw/wmts/EMAP/default/GoogleMapsCompatible/{z}/{y}/{x}", {
+    attribution: "內政部國土測繪中心", maxZoom: 19,
+  }).addTo(map);
+  pins = L.layerGroup().addTo(map);
+  map.on("click", (e) => {
+    setCenter(e.latlng.lat, e.latlng.lng);
+    $("area").value = "";
+    say("已改用你點的位置，按「搜尋」即可。");
+  });
+} else {
+  $("map").textContent = "地圖載入失敗（請確認網路），清單功能仍可使用。";
+}
+
+function say(text) { $("status").textContent = text; }
+function save() { store.set({ places, center }); }
+
+function drawCenter() {
+  if (!map) return;
+  if (me) me.remove();
+  me = center
+    ? L.circle([center.lat, center.lng], { radius: +$("radius").value, color: "#d93a2b", weight: 1, fillOpacity: .05 }).addTo(map)
+    : null;
+}
+function setCenter(lat, lng) {
+  center = { lat, lng };
+  drawCenter();
+  save();
+}
+
+function meters(a, b) {
+  const rad = (d) => d * Math.PI / 180;
+  const h = Math.sin(rad(b.lat - a.lat) / 2) ** 2 +
+    Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(rad(b.lng - a.lng) / 2) ** 2;
+  return 2 * 6371000 * Math.asin(Math.sqrt(h));
+}
+
+function el(tag, text, cls) {
+  const node = document.createElement(tag);
+  if (text) node.textContent = text;
+  if (cls) node.className = cls;
+  return node;
+}
+
+function mapLink(p) {
+  const a = el("a", "在 Google 地圖開啟 ↗");
+  a.href = p.lat != null
+    ? `https://www.google.com/maps/dir/?api=1&destination=${p.lat},${p.lng}`
+    : `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(p.name)}`;
+  a.target = "_blank";
+  a.rel = "noreferrer";
+  return a;
+}
+
+function render() {
+  const list = $("list");
+  list.replaceChildren();
+  if (pins) pins.clearLayers();
+  let n = 0;
+  for (const p of places) {
+    const li = el("li", "", p.id === selected ? "on" : "");
+    const info = el("div", "", "info");
+    const num = p.lat != null ? ++n : null;
+    info.append(el("h3", (num ? num + ". " : "") + p.name));
+    const meta = [p.type, p.distance != null ? `約 ${Math.round(p.distance / 10) * 10} 公尺` : "", p.address];
+    info.append(el("div", meta.filter(Boolean).join(" · "), "dim"));
+    if (p.hours) info.append(el("div", "營業時間：" + p.hours, "dim"));
+    info.append(mapLink(p));
+    info.onclick = (e) => { if (e.target.tagName !== "A") select(p); };
+    const del = el("button", "刪除");
+    del.setAttribute("aria-label", "刪除 " + p.name);
+    del.onclick = () => { places = places.filter((x) => x.id !== p.id); $("winner").style.display = "none"; save(); render(); };
+    li.append(info, del);
+    list.append(li);
+    if (pins && num) {
+      L.marker([p.lat, p.lng], {
+        icon: L.divIcon({
+          className: "",
+          iconSize: [26, 26],
+          html: `<div style="width:26px;height:26px;border-radius:50%;background:${p.id === selected ? "#1f6feb" : "#d93a2b"};color:#fff;border:2px solid #fff;font:700 12px/22px system-ui;text-align:center">${num}</div>`,
+        }),
+      }).bindTooltip(el("span", p.name)).on("click", () => select(p)).addTo(pins);
+    }
+  }
+  if (!places.length) list.append(el("li", "清單是空的。先搜尋附近餐廳，或在下方手動新增。", "dim"));
+  $("count").textContent = places.length ? places.length + " 間" : "";
+  $("pick").disabled = !places.length || timer !== null;
+  $("pick").textContent = places.length ? `幫我決定（共 ${places.length} 間）` : "先加入候選店家";
+}
+
+function select(p) {
+  selected = p.id;
+  render();
+  if (map && p.lat != null) map.setView([p.lat, p.lng], 17);
+}
+
+// ---------- 定位 ----------
+$("locate").onclick = () => {
+  if (!navigator.geolocation) return say("這個瀏覽器不支援定位，請輸入地點或點地圖。");
+  $("locate").disabled = true;
+  say("定位中…");
+  navigator.geolocation.getCurrentPosition(
+    (pos) => {
+      $("locate").disabled = false;
+      const { latitude, longitude, accuracy } = pos.coords;
+      $("area").value = "";
+      setCenter(latitude, longitude);
+      if (map) map.setView([latitude, longitude], accuracy > 500 ? 14 : 16);
+      say(`已定位，誤差約 ±${Math.round(accuracy)} 公尺。${accuracy > 100 ? "偏差較大，請在地圖上點正確位置。" : ""}`);
+    },
+    () => {
+      $("locate").disabled = false;
+      say("無法取得定位，請輸入地點或直接點地圖。");
+    },
+    { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 },
+  );
+};
+
+// ---------- 搜尋 ----------
+async function fetchJson(url, options, ms = 20000) {
+  const res = await fetch(url, { ...options, signal: AbortSignal.timeout(ms) });
+  if (!res.ok) throw new Error(res.status);
+  return res.json();
+}
+
+async function geocode(text) {
+  const q = encodeURIComponent(text);
+  try {
+    const [hit] = await fetchJson(`https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=tw&accept-language=zh-TW&q=${q}`);
+    if (hit) return { lat: +hit.lat, lng: +hit.lon };
+  } catch {}
+  const data = await fetchJson(`https://photon.komoot.io/api/?limit=1&q=${q}`);
+  const f = data.features[0];
+  return f ? { lat: f.geometry.coordinates[1], lng: f.geometry.coordinates[0] } : null;
+}
+
+// 免費伺服器時好時壞，同時詢問多台，採用最先成功的回應
+function overpass(query) {
+  return Promise.any(OVERPASS.map(async (url) => {
+    const data = await fetchJson(url, { method: "POST", body: new URLSearchParams({ data: query }) }, 15000);
+    // 伺服器忙碌時可能回 200 但內容是空的，並附上 remark
+    if (data.remark && !data.elements.length) throw new Error(data.remark);
+    return data.elements;
+  }));
+}
+
+// 備援：Photon 回傳最近的 50 間（沒有營業時間和料理類別），格式轉成和 Overpass 一樣
+async function photonNearby(radius) {
+  const tags = ["restaurant", "fast_food", "food_court"].map((t) => `&osm_tag=amenity:${t}`).join("");
+  const data = await fetchJson(
+    `https://photon.komoot.io/reverse?lat=${center.lat}&lon=${center.lng}&radius=${radius / 1000}&limit=50${tags}`,
+  );
+  return data.features.map((f) => {
+    const p = f.properties;
+    return {
+      type: p.osm_type, id: p.osm_id,
+      lat: f.geometry.coordinates[1], lon: f.geometry.coordinates[0],
+      tags: {
+        name: p.name, amenity: p.osm_value,
+        "addr:city": p.city, "addr:district": p.district, "addr:street": p.street, "addr:housenumber": p.housenumber,
+      },
+    };
+  });
+}
+
+function toPlace(item) {
+  const t = item.tags || {};
+  const lat = item.lat ?? item.center?.lat;
+  const lng = item.lon ?? item.center?.lon;
+  const name = t["name:zh-Hant"] || t["name:zh"] || t.name;
+  if (!name || lat == null) return null;
+  const cuisine = (t.cuisine || "").split(";").map((c) => CUISINE[c.trim()] || c.trim()).filter(Boolean);
+  const address = t["addr:full"] ||
+    [t["addr:city"], t["addr:district"], t["addr:street"], t["addr:housenumber"] && t["addr:housenumber"].replace(/號?$/, "號")]
+      .filter(Boolean).join("");
+  return {
+    id: item.type + item.id, name, lat, lng, address,
+    type: cuisine.slice(0, 2).join("、") || TYPE[t.amenity] || "",
+    hours: t.opening_hours || "",
+    search: [name, t.name, t.cuisine, ...cuisine].join(" ").toLowerCase(),
+    distance: meters(center, { lat, lng }),
+  };
+}
+
+$("searchForm").onsubmit = async (e) => {
+  e.preventDefault();
+  const area = $("area").value.trim();
+  if (!area && !center) return say("請輸入地點、按「使用目前位置」，或點地圖。");
+  $("searchBtn").disabled = true;
+  say("搜尋中…");
+  try {
+    if (area) {
+      const hit = await geocode(area);
+      if (!hit) return say("找不到這個地點，換個寫法，或直接點地圖。");
+      setCenter(hit.lat, hit.lng);
+    }
+    const radius = +$("radius").value;
+    let backup = false;
+    const elements = await overpass(
+      `[out:json][timeout:15];nwr["amenity"~"^(restaurant|fast_food|food_court)$"]["name"](around:${radius},${center.lat},${center.lng});out center tags;`,
+    ).catch(() => {
+      backup = true;
+      return photonNearby(radius);
+    });
+    const keyword = $("keyword").value.trim().toLowerCase();
+    places = elements.map(toPlace)
+      .filter((p) => p && (!keyword || p.search.includes(keyword)))
+      .sort((a, b) => a.distance - b.distance)
+      .slice(0, 30);
+    selected = null;
+    $("winner").style.display = "none";
+    save();
+    render();
+    if (map) map.fitBounds(me.getBounds());
+    say((places.length ? `找到 ${places.length} 間，依距離由近到遠。` : "這個範圍沒有找到，放大範圍或清掉關鍵字再試。") +
+      (backup ? "（主要資料源忙線，這次用備援：沒有營業時間，關鍵字比對較有限。）" : ""));
+  } catch {
+    say("搜尋服務忙碌或網路有問題，請稍後再試。");
+  } finally {
+    $("searchBtn").disabled = false;
+  }
+};
+
+// ---------- 清單與抽選 ----------
+$("radius").onchange = drawCenter;
+$("clear").onclick = () => {
+  if (!places.length || !confirm("要清除整份清單嗎？")) return;
+  clearTimeout(timer);
+  timer = null;
+  places = [];
+  $("winner").style.display = "none";
+  save();
+  render();
+};
+
+$("addForm").onsubmit = (e) => {
+  e.preventDefault();
+  const name = $("newName").value.trim();
+  if (!name) return;
+  places.push({ id: "m" + Date.now(), name, type: "手動新增", lat: null, lng: null });
+  $("newName").value = "";
+  save();
+  render();
+};
+
+$("pick").onclick = () => {
+  if (!places.length || timer !== null) return;
+  const pool = [...places];
+  const winner = pool[Math.floor(Math.random() * pool.length)];
+  const box = $("winner");
+  box.style.display = "block";
+  box.scrollIntoView({ behavior: "smooth", block: "center" });
+  let step = 0;
+  const tick = () => {
+    if (++step < 16 && pool.length > 1) {
+      box.replaceChildren(el("div", "轉動中…"), el("strong", pool[Math.floor(Math.random() * pool.length)].name));
+      timer = setTimeout(tick, 60 + step * step);
+      return;
+    }
+    timer = null;
+    box.replaceChildren(el("div", "就決定是它了"), el("strong", winner.name), mapLink(winner));
+    select(winner);
+  };
+  timer = setTimeout(tick, 0);
+  $("pick").disabled = true;
+};
+
+drawCenter();
+render();
+</script>
+</body>
+</html>
